@@ -200,10 +200,10 @@ class TestMuseSparkPrefill(unittest.TestCase):
                     self.assertEqual(calls, [512, 512] if device == mx.gpu else [1024])
 
     def test_token_split_conditions(self):
-        # The token split needs 2 ranks, a cache, the GPU, an unquantized o_proj
-        # and TOKEN_SPLIT_MIN_TOKENS rows. model_parallel_tests.py checks its
-        # results on 2 ranks.
-        def text_model(size=2, quantize=False, **text):
+        # The token split needs 2 or more ranks with sum_scatter, a cache, the GPU,
+        # an unquantized o_proj and TOKEN_SPLIT_MIN_ROWS rows per rank.
+        # model_parallel_tests.py checks its results.
+        def text_model(size=2, quantize=False, sum_scatter=True, **text):
             model = create_model(**text)
             if quantize:
                 nn.quantize(
@@ -213,10 +213,19 @@ class TestMuseSparkPrefill(unittest.TestCase):
                     mode="nvfp4",
                     class_predicate=lambda path, _: path.endswith("o_proj"),
                 )
-            model.shard(Group(0, size))
+
+            # The backend for the sum_scatter probe of Model.shard.
+            def fake_sum_scatter(x, group):
+                if not sum_scatter:
+                    raise RuntimeError("[ring] sum_scatter not supported.")
+                return x[: x.shape[0] // group.size()]
+
+            with patch.object(mx.distributed, "sum_scatter", fake_sum_scatter):
+                model.shard(Group(0, size))
             return model.model.language_model, model.make_cache()
 
         text, cache = text_model()
+        text4, cache4 = text_model(size=4, num_key_value_heads=4)
         shapes = [(1, 255), (1, 256), (1, 511), (1, 512), (1, 513), (2, 255), (2, 256)]
         split = [None, None, None, 512, 513, None, 512]
         for device in devices():
@@ -225,14 +234,20 @@ class TestMuseSparkPrefill(unittest.TestCase):
                     h = mx.zeros((*shape, 64))
                     expected = rows if device == mx.gpu else None
                     self.assertEqual(text._token_split_rows(h, cache), expected)
+                # 4 ranks: from 1024 rows; the last 3 rows are on all ranks.
+                for L, rows in [(1023, None), (1024, 1024), (1027, 1027)]:
+                    h = mx.zeros((1, L, 64))
+                    expected = rows if device == mx.gpu else None
+                    self.assertEqual(text4._token_split_rows(h, cache4), expected)
                 # Without a cache (training): the stock path.
                 h = mx.zeros((1, 1024, 64))
                 self.assertIsNone(text._token_split_rows(h, [None] * len(cache)))
-                # One rank, four ranks or a quantized o_proj: the stock path.
+                # One rank, a quantized o_proj or no sum_scatter: the stock path.
                 for other, other_cache in [
                     text_model(size=1),
-                    text_model(size=4, num_key_value_heads=4),
                     text_model(quantize=True),
+                    text_model(sum_scatter=False),
+                    text_model(size=4, sum_scatter=False, num_key_value_heads=4),
                 ]:
                     self.assertIsNone(other._token_split_rows(h, other_cache))
 

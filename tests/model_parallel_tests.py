@@ -308,17 +308,30 @@ class TestModelParallel(unittest.TestCase):
                     self.assertTrue(mx.allclose(e, out, rtol=1e-3, atol=1e-3))
 
     def test_muse_spark_token_split(self):
-        # Prefill on 2 ranks: the token split gives the same logits as the
-        # stock path, at every position.
+        # Prefill on 2 or more ranks: the token split gives the same logits as
+        # the stock path, at every position. More than 2 ranks: with the sums in
+        # rank order on both paths (the backend can add them in another order).
         group = mx.distributed.init()
-        if group.size() != 2:
-            self.skipTest("Needs 2 ranks.")
+        N = group.size()
+        if N == 1:
+            self.skipTest("Needs 2 or more ranks.")
+        # Ring and MPI have no sum_scatter: the test gives them one.
+        native = muse_layers.supports_sum_scatter(group)
 
         def create(dtype, mode=None, **text):
             mx.random.seed(0)
+            # Sizes that N divides. These are MUSE_SPARK_OPEN's for 2 ranks.
+            sizes = {
+                "vocab_size": 64 * N,
+                "hidden_size": 32 * N,
+                "num_attention_heads": 2 * N,
+                "num_key_value_heads": N,
+                "moe_hidden_size": 32 * N,
+                "moe_intermediate_size": 64 * N,
+            }
             config = {
                 **MUSE_SPARK_OPEN,
-                "text_config": {**MUSE_SPARK_OPEN["text_config"], **text},
+                "text_config": {**MUSE_SPARK_OPEN["text_config"], **sizes, **text},
             }
             model = muse_spark.Model(muse_spark.ModelArgs.from_dict(config))
             model.set_dtype(dtype)
@@ -341,14 +354,19 @@ class TestModelParallel(unittest.TestCase):
             mx.eval(model.parameters())
             return model
 
-        # Chunks around TOKEN_SPLIT_MIN_TOKENS, odd chunks, decode steps past
-        # the window (the sliding caches wrap), then more chunks.
+        # Chunks around the threshold, odd chunks, decode steps past the window
+        # (the sliding caches wrap), then more chunks.
         schedule = [2048, 1025, 512, 513, 511, 256, 255, ("d", 10), 700, 9]
+        if N > 2:
+            # Around the threshold, with up to N - 1 rows that all ranks keep.
+            t = muse_model.TOKEN_SPLIT_MIN_ROWS * N
+            schedule[1:1] = [t + N - 1, t, t - 1]
         n = sum(x for x in schedule if isinstance(x, int))
-        # The same tokens on both ranks.
+        # The same tokens on all ranks.
         x = mx.random.randint(0, 128, shape=(2, n), key=mx.random.key(1))
 
-        def run(model, batch=1, padding=None, schedule=schedule, tokens=x):
+        def run(model, batch=1, padding=None, schedule=schedule, tokens=x, greedy=None):
+            # The decode tokens are the argmax of greedy (if given) or of the run.
             cache = make_prompt_cache(model)
             if padding is not None:
                 cache = [
@@ -363,7 +381,10 @@ class TestModelParallel(unittest.TestCase):
             for item in schedule:
                 if isinstance(item, tuple):
                     for _ in range(item[1]):
-                        y = mx.argmax(outputs[-1][:, -1:], axis=-1)
+                        logits = outputs[-1]
+                        if greedy is not None:
+                            logits = greedy[:, : sum(o.shape[1] for o in outputs)]
+                        y = mx.argmax(logits[:, -1:], axis=-1)
                         outputs.append(model(y, cache=cache))
                         mx.eval(outputs[-1])
                     continue
@@ -372,7 +393,7 @@ class TestModelParallel(unittest.TestCase):
                 pos += item
             return mx.concatenate(outputs, axis=1)
 
-        no_split = patch.object(muse_model, "TOKEN_SPLIT_MIN_TOKENS", 1 << 30)
+        no_split = patch.object(muse_model, "TOKEN_SPLIT_MIN_ROWS", 1 << 30)
         one_call = patch.object(muse_layers, "WINDOW_QUERY_BLOCK", 1 << 30)
 
         def check(model, split, **kwargs):
@@ -384,6 +405,45 @@ class TestModelParallel(unittest.TestCase):
             self.assertTrue(mx.array_equal(expected, out))
             self.assertEqual(f.called, split)
             return [c.args[0].shape[0] for c in f.call_args_list]
+
+        def ordered_sum(ranks):
+            # all_sum that adds the ranks in this order, on every backend.
+            def all_sum(x, *, group=None, stream=None):
+                parts = mx.distributed.all_gather(x[None], group=group)
+                out = parts[ranks[0]]
+                for r in ranks[1:]:
+                    out = out + parts[r]
+                return out
+
+            return all_sum
+
+        if N > 2 and native:
+            # The sums of the backend (JACCL: arrival order): as close to the stock
+            # path as the stock path with the ranks in reverse order. Decode uses
+            # the tokens of the stock run.
+            model = create(mx.bfloat16)
+            with self.subTest(sums="backend"):
+                with no_split, one_call:
+                    expected = run(model)
+                    reverse = ordered_sum(range(N - 1, -1, -1))
+                    with patch.object(mx.distributed, "all_sum", reverse):
+                        other = run(model, greedy=expected)
+                out = run(model, greedy=expected)
+                for stat in (mx.mean, mx.max):
+                    spread = stat(mx.abs(other - expected)).item()
+                    diff = stat(mx.abs(out - expected)).item()
+                    self.assertLessEqual(diff, 4 * spread)
+
+        if N > 2 or not native:
+            # The sums in rank order from here, for the stock path and the split.
+            rank_sum = ordered_sum(range(N))
+
+            def sum_scatter(x, *, group=None, stream=None):
+                m, r = x.shape[0] // N, group.rank()
+                return rank_sum(x, group=group)[r * m : (r + 1) * m]
+
+            self.enterContext(patch.object(mx.distributed, "all_sum", rank_sum))
+            self.enterContext(patch.object(mx.distributed, "sum_scatter", sum_scatter))
 
         cases = [(dtype, None, {}) for dtype in (mx.bfloat16, mx.float32)]
         cases += [
@@ -397,8 +457,8 @@ class TestModelParallel(unittest.TestCase):
                 mx.float32,
                 None,
                 {
-                    "hidden_size": 4096,
-                    "moe_hidden_size": 2048,
+                    "hidden_size": 4096 // N * N,
+                    "moe_hidden_size": 2048 // N * N,
                     "num_local_experts": 256,
                 },
             ),
@@ -412,11 +472,12 @@ class TestModelParallel(unittest.TestCase):
             with self.subTest(batch=2, padding=padding):
                 check(model, split=True, batch=2, padding=padding)
 
-        # The threshold counts B * L rows: decode of 601 sequences also splits.
-        y = mx.random.randint(0, 128, shape=(601, 12), key=mx.random.key(2))
-        with self.subTest(batch=601):
-            rows = check(model, True, batch=601, schedule=[12, ("d", 3)], tokens=y)
-            self.assertIn(601, rows)
+        # The threshold counts B * L rows: decode of B sequences also splits.
+        B = 300 * N + N - 1
+        y = mx.random.randint(0, 128, shape=(B, 12), key=mx.random.key(2))
+        with self.subTest(batch=B):
+            rows = check(model, True, batch=B, schedule=[12, ("d", 3)], tokens=y)
+            self.assertIn(B, rows)
 
         # The CPU runs the stock path: some ops give other results for fewer rows.
         old = mx.default_device()
@@ -429,10 +490,19 @@ class TestModelParallel(unittest.TestCase):
 
         # Without a cache (training): the stock path.
         model = create(mx.float32)
+        tokens = x[:1, : 300 * N]
         with no_split, one_call:
-            expected = model(x[:1, :600])
+            expected = model(tokens)
         with patch.object(muse_layers, "sum_own_rows", side_effect=AssertionError):
-            self.assertTrue(mx.array_equal(expected, model(x[:1, :600])))
+            self.assertTrue(mx.array_equal(expected, model(tokens)))
+
+        # A backend without sum_scatter (ring, MPI): the stock path.
+        error = RuntimeError("[ring] sum_scatter not supported.")
+        with patch.object(mx.distributed, "sum_scatter", side_effect=error):
+            model = create(mx.bfloat16)
+            self.assertFalse(model.model.language_model.has_sum_scatter)
+            with self.subTest(sum_scatter=False):
+                check(model, split=False)
 
     def test_pipeline_layer_assignment(self):
         def assignment(num_layers, size, split=None):

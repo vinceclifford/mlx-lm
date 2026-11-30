@@ -20,6 +20,7 @@ from mlx_lm.models.muse_spark.layers import (
     gather_own_rows,
     on_metal_gpu,
     own_rows,
+    supports_sum_scatter,
 )
 from mlx_lm.models.muse_spark.vision import VisionAdapter, VisionTower
 
@@ -33,11 +34,11 @@ __all__ = [
 # TODO: mx.contiguous of a slice fails on arrays this large; copy in chunks.
 _MAX_COPY_ELEMENTS = 1 << 31
 
-# Prefill on 2 ranks: from this many tokens (B * L), each rank finishes only its
-# half of the tokens between the collectives. MLX can pick other matmul kernels
-# for half of the rows, with other results; this depends on the shapes and the
+# Prefill on N ranks: from this many rows (B * L // N) per rank, each rank
+# finishes only its rows between the collectives. MLX can pick other matmul
+# kernels for fewer rows, with other results; this depends on the shapes and the
 # chip. Muse Spark's shapes give the same results from this size (checked on M5).
-TOKEN_SPLIT_MIN_TOKENS = 512
+TOKEN_SPLIT_MIN_ROWS = 256
 
 
 class MuseSparkTextModel(PipelineMixin, nn.Module):
@@ -55,6 +56,8 @@ class MuseSparkTextModel(PipelineMixin, nn.Module):
             for rope_theta, layer_type in zip(args.layer_rope_theta, args.layer_types)
         ]
         self.norm = nn.RMSNorm(args.hidden_size, eps=args.rms_norm_eps)
+        # Model.shard sets this: the token split needs sum_scatter.
+        self.has_sum_scatter = False
 
     def _token_split_rows(self, h: mx.array, cache: list[Any]) -> int | None:
         """The number of rows (B * L) if the token split applies to h, else None."""
@@ -62,9 +65,11 @@ class MuseSparkTextModel(PipelineMixin, nn.Module):
         layers = self.pipeline_layers
         group = layers[0].mlp.sharding_group if layers else None
         if (
-            rows < TOKEN_SPLIT_MIN_TOKENS
-            or group is None
-            or group.size() != 2
+            group is None
+            or group.size() == 1
+            or rows // group.size() < TOKEN_SPLIT_MIN_ROWS
+            # The split sums the rows with sum_scatter (see sum_own_rows).
+            or not self.has_sum_scatter
             or self.pipeline_size > 1
             # Without a cache (training), the gradients of the split are wrong.
             or cache[0] is None
@@ -326,6 +331,9 @@ class Model(nn.Module):
         assert vocab % N == 0, f"group size {N} must divide vocab_size {vocab}"
         self.lm_head = shard_linear(self.lm_head, "all-to-sharded", group=group)
         self.sharding_group = group
+        # A collective: all ranks shard the model at the same point.
+        text = self.model.language_model
+        text.has_sum_scatter = N > 1 and supports_sum_scatter(group)
         for layer in self.layers:
             attn = layer.self_attn
             q_dim = attn.n_heads * attn.head_dim

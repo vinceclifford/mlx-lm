@@ -39,6 +39,7 @@ __all__ = [
     "residual_gate_coefficients",
     "row_parallel_linear",
     "sum_own_rows",
+    "supports_sum_scatter",
     "windowed_attention",
 ]
 
@@ -74,30 +75,43 @@ def on_metal_gpu() -> bool:
 
 
 def own_rows(x: mx.array, group: mx.distributed.Group) -> mx.array:
-    """The rows of this rank (2 ranks only): [r * m, (r + 1) * m) with
-    m = len(x) // 2, then the last row if len(x) is odd. Both ranks keep it."""
-    m, r = x.shape[0] // 2, group.rank()
+    """The rows of this rank: [r * m, (r + 1) * m) with m = len(x) // N, then
+    the last len(x) - N * m rows. All ranks keep these."""
+    N, r = group.size(), group.rank()
+    m = x.shape[0] // N
     own = x[r * m : (r + 1) * m]
-    return mx.concatenate([own, x[2 * m :]]) if x.shape[0] > 2 * m else own
+    return mx.concatenate([own, x[N * m :]]) if x.shape[0] > N * m else own
 
 
 def sum_own_rows(x: mx.array, group: mx.distributed.Group) -> mx.array:
-    """all_sum(x)[own rows]. Each rank sends only the rows of the other rank."""
-    m, r = x.shape[0] // 2, group.rank()
-    peer = mx.distributed.all_gather(x[(1 - r) * m : (2 - r) * m], group=group)
-    # The same add as all_sum: with 2 ranks the order does not matter.
-    own = x[r * m : (r + 1) * m] + peer[(1 - r) * m : (2 - r) * m]
-    if x.shape[0] == 2 * m:
+    """all_sum(x)[own rows]. Each rank sends only the rows of the other ranks."""
+    N = group.size()
+    m = x.shape[0] // N
+    # With more than 2 ranks, the order of the adds can differ from all_sum.
+    own = mx.distributed.sum_scatter(x[: N * m], group=group)
+    if x.shape[0] == N * m:
         return own
-    tail = mx.distributed.all_sum(x[2 * m :], group=group)
+    tail = mx.distributed.all_sum(x[N * m :], group=group)
     return mx.concatenate([own, tail])
 
 
 def gather_own_rows(x: mx.array, group: mx.distributed.Group, rows: int) -> mx.array:
     """All `rows` rows from the rows of each rank (see own_rows)."""
-    m = rows // 2
+    N = group.size()
+    m = rows // N
     full = mx.distributed.all_gather(x[:m], group=group)
-    return mx.concatenate([full, x[m:]]) if rows > 2 * m else full
+    return mx.concatenate([full, x[m:]]) if rows > N * m else full
+
+
+def supports_sum_scatter(group: mx.distributed.Group) -> bool:
+    """True if the backend of group has sum_scatter. A collective: all ranks
+    must call it at the same point."""
+    try:
+        # Ring and MPI raise on every rank in eval, before they send data.
+        mx.eval(mx.distributed.sum_scatter(mx.zeros((group.size(),)), group=group))
+    except RuntimeError:
+        return False
+    return True
 
 
 def windowed_attention(
